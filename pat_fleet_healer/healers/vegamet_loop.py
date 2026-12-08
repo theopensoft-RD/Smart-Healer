@@ -37,6 +37,11 @@ class VegametLoopHealer(Healer):
     name = "loop"
 
     def run(self, ctx):
+        # v541: no radar worker on this node (disabled on purpose: a flow-only MODE=DROPLER node) = no VEGAMET to
+        # judge. Same rule as the liveness healer since v540; before, a flow-only node was reported as
+        # radar.vegamet-off-network though it has no controller at all.
+        if not ctx.svc_enabled("pat-smart-radar"):
+            return
         st = ctx.state_load(_S) or {}
         verdict, ev = self._judge(ctx)
         if verdict is None:
