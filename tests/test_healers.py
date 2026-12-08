@@ -55,6 +55,7 @@ def mkctx(state=None, env=None, **over):
         "sh":            lambda c, timeout=15: (0, "", ""),
         "log":           lambda m: rec["log"].append(m),
         "svc_active":    lambda s: True,
+        "svc_state":     lambda s: "active",
         "svc_enabled":   lambda s: True,
         "unit_exists":   lambda s: True,
         "svc_age":       lambda s: 999,
@@ -527,15 +528,17 @@ check("T-runner with DEVICE_ID -> no infra-only marker",
       not any(c == "agent.infra-only" for c, _ in rec["events"]))
 
 # T-registry: exactly these healers survive on an identity-less node (a sign): the four infra ones
-# plus, since v536, the boot marker and the two stream/MQTT channel healers that pick the sign's units
+# plus, since v536, the boot marker and the two stream/MQTT channel healers that pick the sign's units,
+# plus the SmartPlant edge pair (an edge board has no DEVICE_ID; both are no-ops without the edge units)
 _infra = sorted(h.name for h in default_registry() if not getattr(h, "requires_identity", True))
-check("T-registry infra set = beszel/boot/connectivity/disk-hygiene/mqtt-channel/net-probe/stream-socket",
-      _infra == ["beszel", "boot", "connectivity", "disk-hygiene", "mqtt-channel", "net-probe", "stream-socket"])
+check("T-registry infra set = beszel/boot/connectivity/disk-hygiene/edge-broker/edge-liveness/mqtt-channel/net-probe/stream-socket",
+      _infra == ["beszel", "boot", "connectivity", "disk-hygiene", "edge-broker", "edge-liveness",
+                 "mqtt-channel", "net-probe", "stream-socket"])
 
-# T-registry: 14 healers, boot marker first then dependency, unique names, F17 after stream-camera
+# T-registry: 16 healers, boot marker first then dependency, unique names, F17 after stream-camera
 reg = default_registry()
 names = [h.name for h in reg]
-check("T-registry has 14 healers", len(reg) == 14)
+check("T-registry has 16 healers", len(reg) == 16)
 check("T-registry names unique", len(set(names)) == len(names))
 check("T-registry boot marker first, dependency next", names[:2] == ["boot", "dependency"])
 check("T-registry loop verdict after the radar repair, dropler after loop",
@@ -2127,6 +2130,320 @@ h.run(ctx)
 check("V8e no camera (stream disabled) -> no repair, no escalation, no event",
       rec["restart"] == [] and rec["escalate"] == [] and rec["events"] == [])
 check("V8 version 541", _V == "541")
+
+# ===========================================================================
+# E5/E6 SmartPlant IRIV edge boards (plant cabinets + outside vibration boards)
+#   edge-liveness: repair FAILED edge units only (a stopped one may be a technician running the agent by hand)
+#   edge-broker:   report the cabinet broker's bridge to the centre, on transition; never restart anything
+#   identity:      cabinet_id from cabinet.yaml when there is no DEVICE_ID; hostname when there is no file
+# On the water fleet (no smartplant-edge unit) both healers must be a strict no-op.
+# ===========================================================================
+import json as _json
+from pat_fleet_healer.healers.edge_services import EdgeServicesHealer, SERVICES as _EDGE_UNITS
+from pat_fleet_healer.healers.edge_broker import EdgeBrokerHealer, PROBE as _EDGE_PROBE
+from pat_fleet_healer.context import production_context as _prod_ctx
+from pat_fleet_healer.core import shell as _SHM, systemd as _SDM, events as _EVM
+from pat_fleet_healer import config as _CFGM
+from pat_fleet_healer import events_schema as _SCH5
+
+_BR_UP = "$SYS/broker/connection/iriv-NYP-CTL-006/state 1"
+_BR_DOWN = "$SYS/broker/connection/iriv-NYP-CTL-006/state 0"
+
+
+def _edgectx(states=None, enabled=None, age=999, by_hand=None, bridge=None, state=None, **over):
+    """An edge board: smartplant-edge installed + enabled, no DEVICE_ID. states: svc -> `systemctl is-active` word
+    (default active). by_hand: pgrep rc (None = 1, nobody). bridge: mosquitto_sub output ("" = nothing to read).
+    Every shell command lands in rec['sh']."""
+    st = dict(states or {})
+    en = set(_EDGE_UNITS if enabled is None else enabled)
+    cmds = []
+    def _sh(c, timeout=15):
+        cmds.append(c)
+        if c.startswith("pgrep"):
+            rc = 1 if by_hand is None else by_hand
+            return (rc, "4242" if rc == 0 else "", "")
+        if c.startswith("mosquitto_sub"):
+            return (0, bridge, "") if bridge else (27, "", "")
+        return (0, "", "")
+    o = dict(sh=_sh, unit_exists=lambda s: s in _EDGE_UNITS, svc_enabled=lambda s: s in en,
+             svc_state=lambda s: st.get(s, "active"), svc_active=lambda s: st.get(s, "active") == "active",
+             svc_age=lambda s: age)
+    o.update(over)
+    ctx, rec = mkctx(state=state, **o)
+    ctx.cfg.device_id = ""
+    rec["sh"] = cmds
+    return ctx, rec
+
+def _evs(rec, code):
+    return [f for c, f in rec["events"] if c == code]
+
+# --- EA: the no-op proof on a water-fleet node -------------------------------------------------------------
+# EA1/EA2: every service call is recorded; with no smartplant-edge unit the ONLY call is the existence check
+for _H in (EdgeServicesHealer, EdgeBrokerHealer):
+    _calls = []
+    ctx, rec = mkctx(unit_exists=lambda s: False, svc_enabled=lambda s: False, svc_active=lambda s: False,
+                     svc_state=lambda s: "failed", svc_age=lambda s: 999)   # every pat-smart unit looks dead too
+    for _k, _f in list(ctx._svc.items()):
+        ctx._svc[_k] = (lambda k, f: lambda *a, **kw: (_calls.append((k,) + a), f(*a, **kw))[1])(_k, _f)
+    _H().run(ctx)
+    check("EA %s on a water node: the only call is unit_exists(smartplant-edge)" % _H.name,
+          _calls == [("unit_exists", "smartplant-edge")])
+    check("EA %s on a water node: no event, escalation, restart, state write" % _H.name,
+          not rec["events"] and not rec["escalate"] and not rec["restart"] and rec["saved"] is None and not rec["log"])
+
+# EA3: the same two healers through the PRODUCTION wiring (real core.systemd / core.shell, only the shell
+# itself replaced by a recorder that answers "no such unit"): one systemctl call each, nothing written
+_cmds = []
+def _rec_sh(c, timeout=15):
+    _cmds.append(c)
+    return (0, "", "")
+_orig_sh = (_SHM.sh, _SDM.sh)
+_orig_np = os.environ.get("HEALER_NO_PUSH")
+_SHM.sh = _SDM.sh = _rec_sh
+os.environ["HEALER_NO_PUSH"] = "1"
+try:
+    _pcfg = Config(env_path=os.devnull, overrides={})
+    _pcfg.state_dir = tempfile.mkdtemp(); _TMP.append(_pcfg.state_dir)
+    _pctx = _prod_ctx(_pcfg)
+    EdgeServicesHealer().run(_pctx)
+    EdgeBrokerHealer().run(_pctx)
+finally:
+    _SHM.sh, _SDM.sh = _orig_sh
+    if _orig_np is None:
+        os.environ.pop("HEALER_NO_PUSH", None)
+    else:
+        os.environ["HEALER_NO_PUSH"] = _orig_np
+check("EA3 production wiring, no edge unit: exactly one `systemctl list-unit-files smartplant-edge.service` per healer",
+      _cmds == ["systemctl list-unit-files smartplant-edge.service --no-legend 2>/dev/null"] * 2)
+check("EA3 production wiring, no edge unit: nothing written to the state dir (no events.jsonl, no state)",
+      os.listdir(_pcfg.state_dir) == [])
+check("EA3 production context wires svc_state", "svc_state" in _pctx._svc)
+
+# EA4: the edge software installed but its anchor unit disabled (not in use) -> nothing, even with a failed console
+ctx, rec = _edgectx(states={"smartplant-console": "failed"}, enabled=[])
+EdgeServicesHealer().run(ctx); EdgeBrokerHealer().run(ctx)
+check("EA4 smartplant-edge installed but disabled -> no restart, no event, no probe",
+      not rec["restart"] and not rec["events"] and not rec["escalate"] and rec["sh"] == [])
+
+# --- EL: edge-liveness ------------------------------------------------------------------------------------
+# EL1 enabled + FAILED past grace -> reset-failed + restart (L1), coded event, quota recorded
+ctx, rec = _edgectx(states={"smartplant-edge": "failed"})
+EdgeServicesHealer().run(ctx)
+check("EL1 failed smartplant-edge -> restarted", rec["restart"] == ["smartplant-edge"])
+check("EL1 ... edge.svc-restarted names the unit and its state",
+      _evs(rec, "edge.svc-restarted") == [{"svc": "smartplant-edge", "was": "failed"}])
+check("EL1 ... quota recorded under edge-liveness:<unit>, no escalation",
+      rec["rate_hit"] == ["edge-liveness:smartplant-edge"] and not rec["escalate"])
+check("EL1 ... the by-hand guard asked pgrep with the self-match-proof pattern",
+      "pgrep -f '[e]dge[.]agent'" in rec["sh"])
+
+# EL1b all four units covered, in order
+ctx, rec = _edgectx(states=dict((u, "failed") for u in _EDGE_UNITS))
+EdgeServicesHealer().run(ctx)
+check("EL1b all four failed edge units -> restarted in order (edge, console, oled, mosquitto)",
+      rec["restart"] == ["smartplant-edge", "smartplant-console", "smartplant-oled", "mosquitto"])
+
+# EL1c a healthy board: nothing at all
+ctx, rec = _edgectx()
+EdgeServicesHealer().run(ctx)
+check("EL1c all edge units active -> nothing", not rec["restart"] and not rec["events"] and rec["saved"] is None)
+
+# EL2 enabled + INACTIVE (stopped by a person) -> never started; reported once, from the 2nd tick
+ctx, rec = _edgectx(states={"smartplant-edge": "inactive"})
+h = EdgeServicesHealer()
+h.run(ctx)
+check("EL2 stopped agent, 1st tick -> no restart, no event yet", not rec["restart"] and not rec["events"])
+h.run(ctx); h.run(ctx); h.run(ctx)
+check("EL2 stopped agent over 4 ticks -> edge.svc-stopped exactly once",
+      _evs(rec, "edge.svc-stopped") == [{"svc": "smartplant-edge"}])
+check("EL2 ... and NEVER started (a second agent would fight the hand-run one for the DO lines)",
+      rec["restart"] == [] and rec["rate_hit"] == [] and not rec["escalate"])
+ctx._svc["svc_state"] = lambda s: "active"
+h.run(ctx); h.run(ctx)
+check("EL2b running again -> edge.svc-ok once, naming what it was", _evs(rec, "edge.svc-ok") == [{"svc": "smartplant-edge", "was": "stopped"}])
+
+# EL2c caught stopped for ONE tick (a deploy's restart) -> no report at all
+ctx, rec = _edgectx(states={"smartplant-console": "inactive"})
+h = EdgeServicesHealer(); h.run(ctx)
+ctx._svc["svc_state"] = lambda s: "active"
+h.run(ctx)
+check("EL2c one-tick stop then active -> no event at all", not rec["events"] and not rec["restart"])
+
+# EL3 a DISABLED unit is untouched even when failed
+ctx, rec = _edgectx(states={"smartplant-oled": "failed"}, enabled=["smartplant-edge", "smartplant-console", "mosquitto"])
+EdgeServicesHealer().run(ctx)
+check("EL3 disabled oled (failed) -> untouched", not rec["restart"] and not rec["events"] and not rec["escalate"])
+
+# EL4 startup grace
+ctx, rec = _edgectx(states={"smartplant-edge": "failed"}, age=10)
+EdgeServicesHealer().run(ctx)
+check("EL4 failed but younger than the grace -> no restart", not rec["restart"] and not rec["events"])
+
+# EL5 systemd's own Restart= wait (activating) -> left to systemd; no restart that would reset its start limit
+for _w in ("activating", "deactivating", "reloading"):
+    ctx, rec = _edgectx(states={"smartplant-edge": _w})
+    EdgeServicesHealer().run(ctx)
+    check("EL5 %s -> left to systemd (no restart, no pgrep)" % _w, not rec["restart"] and not any(c.startswith("pgrep") for c in rec["sh"]))
+
+# EL6 a probe that answered nothing -> never act blind
+ctx, rec = _edgectx(states={"smartplant-edge": ""})
+EdgeServicesHealer().run(ctx)
+check("EL6 unreadable unit state -> nothing", not rec["restart"] and not rec["events"])
+
+# EL7 quota spent -> escalate crash-loop, no restart; once per quota window, not every tick
+ctx, rec = _edgectx(states={"smartplant-edge": "failed"}, rate_ok=lambda n: False)
+h = EdgeServicesHealer()
+h.run(ctx); h.run(ctx); h.run(ctx)
+check("EL7 crash loop (quota spent) -> escalated ONCE over 3 ticks, no restart",
+      rec["escalate"] == [("edge-liveness:smartplant-edge", "svc-crash-loop")] and not rec["restart"])
+ctx, rec = _edgectx(states={"smartplant-edge": "failed"}, rate_ok=lambda n: False,
+                    state={"units": {"smartplant-edge": {"v": "crash-loop", "t": time.time() - 1900}}})
+EdgeServicesHealer().run(ctx)
+check("EL7 ... and again after a full quota window", rec["escalate"] == [("edge-liveness:smartplant-edge", "svc-crash-loop")])
+ctx._svc["svc_state"] = lambda s: "active"
+EdgeServicesHealer().run(ctx)
+check("EL7 ... recovery -> edge.svc-ok was=crash-loop", _evs(rec, "edge.svc-ok") == [{"svc": "smartplant-edge", "was": "crash-loop"}])
+
+# EL8 the restart itself fails (no sudoers on this board) -> escalate
+ctx, rec = _edgectx(states={"mosquitto": "failed"}, restart=lambda s: False)
+EdgeServicesHealer().run(ctx)
+check("EL8 restart failed -> escalate svc-restart-failed", rec["escalate"] == [("edge-liveness:mosquitto", "svc-restart-failed")])
+
+# EL9 the agent is being run by hand (failed unit, edge.agent process outside it) -> not restarted
+ctx, rec = _edgectx(states={"smartplant-edge": "failed", "smartplant-console": "failed"}, by_hand=0)
+EdgeServicesHealer().run(ctx)
+check("EL9 failed agent but edge.agent runs by hand -> agent NOT restarted; the console still is",
+      rec["restart"] == ["smartplant-console"])
+ctx, rec = _edgectx(states={"smartplant-edge": "failed"}, by_hand=124)
+EdgeServicesHealer().run(ctx)
+check("EL9b pgrep unreadable -> cannot rule out a hand-run agent -> not restarted", rec["restart"] == [])
+
+# --- EB: edge-broker (report only) -----------------------------------------------------------------------
+# EB1 first sight connected -> quiet, state recorded; steady -> no further state writes
+ctx, rec = _edgectx(bridge=_BR_UP)
+h = EdgeBrokerHealer(); h.run(ctx)
+check("EB1 bridge up on first sight -> no event, state up",
+      not rec["events"] and (rec["saved"] or {}).get("v") == "up" and rec["saved"].get("bridge") == "iriv-NYP-CTL-006")
+rec["saved"] = None; h.run(ctx)
+check("EB1 steady up -> no state write each tick", rec["saved"] is None and not rec["events"])
+
+# EB2 drop: confirmed on the 2nd tick, reported once, with the WAN evidence; nothing restarted
+ctx, rec = _edgectx(bridge=_BR_DOWN)
+h = EdgeBrokerHealer(); h.run(ctx)
+check("EB2 bridge down, 1st tick -> no event yet (a blip is not news)", not rec["events"])
+h.run(ctx); h.run(ctx)
+_d = _evs(rec, "edge.bridge-down")
+check("EB2 bridge down 2 ticks -> edge.bridge-down once with bridge/ticks/wan",
+      _d == [{"bridge": "iriv-NYP-CTL-006", "ticks": 2, "wan": True}])
+check("EB2 ... report only: no restart, no escalation, no systemctl at all",
+      not rec["restart"] and not rec["escalate"] and not any("systemctl" in c for c in rec["sh"]))
+# EB3 back -> edge.bridge-up with the duration
+ctx._svc["sh"] = lambda c, timeout=15: (0, _BR_UP, "") if c.startswith("mosquitto_sub") else (1, "", "")
+h.run(ctx)
+_u = _evs(rec, "edge.bridge-up")
+check("EB3 reconnected after a reported drop -> edge.bridge-up once with down_s",
+      len(_u) == 1 and _u[0].get("bridge") == "iriv-NYP-CTL-006" and _u[0].get("down_s", -1) >= 0)
+
+# EB4 one-tick blip -> nothing at all
+ctx, rec = _edgectx(bridge=_BR_DOWN)
+h = EdgeBrokerHealer(); h.run(ctx)
+ctx._svc["sh"] = lambda c, timeout=15: (0, _BR_UP, "")
+h.run(ctx)
+check("EB4 one-tick drop then up -> no event", not rec["events"])
+
+# EB5 a long outage -> one error for a human; still no restart of mosquitto
+ctx, rec = _edgectx(bridge=_BR_DOWN, tcp_up=lambda *a, **k: False,
+                    state={"v": "down", "since": time.time() - 1900, "n": 31, "reported": True, "bridge": "iriv-NYP-CTL-006"})
+h = EdgeBrokerHealer(); h.run(ctx); h.run(ctx)
+_l = _evs(rec, "edge.bridge-down-long")
+check("EB5 down for > EDGE_BRIDGE_LONG_S -> edge.bridge-down-long once, wan evidence false",
+      len(_l) == 1 and _l[0]["down_s"] >= 1800 and _l[0]["wan"] is False)
+check("EB5 ... and mosquitto is NOT restarted", not rec["restart"] and not any("restart" in c for c in rec["sh"]))
+
+# EB6 mosquitto itself not running -> nothing to ask; no probe, state untouched (edge-liveness owns it)
+ctx, rec = _edgectx(states={"mosquitto": "failed"}, bridge=_BR_DOWN)
+EdgeBrokerHealer().run(ctx)
+check("EB6 mosquitto down -> no mosquitto_sub, no event, no state", rec["sh"] == [] and not rec["events"] and rec["saved"] is None)
+
+# EB7 no bridge configured / mosquitto_sub missing -> unknown, say nothing
+ctx, rec = _edgectx(bridge="")
+EdgeBrokerHealer().run(ctx)
+check("EB7 nothing to read -> no event, no state", not rec["events"] and rec["saved"] is None)
+
+# EB8 the probe itself: loopback, the retained $SYS topic quoted for the shell, one message, bounded wait, read-only
+check("EB8 probe = mosquitto_sub on 127.0.0.1:1883, quoted $SYS topic, -C 1, -W 3, nothing published",
+      _EDGE_PROBE.startswith("mosquitto_sub -h 127.0.0.1 -p 1883 ")
+      and "-t '$SYS/broker/connection/+/state'" in _EDGE_PROBE and " -C 1 " in _EDGE_PROBE and " -W 3" in _EDGE_PROBE
+      and " -r" not in _EDGE_PROBE and " -m " not in _EDGE_PROBE and "mosquitto_pub" not in _EDGE_PROBE)
+_hb = EdgeBrokerHealer()
+for _out, _want in ((_BR_UP, ("iriv-NYP-CTL-006", True)), (_BR_DOWN, ("iriv-NYP-CTL-006", False)),
+                    ("Error: Connection refused", None), ("$SYS/broker/connection/x/state 2", None), ("", None)):
+    ctx, rec = _edgectx(bridge=_out)
+    check("EB8 parse %r -> %r" % (_out[:40], _want), _hb._bridge(ctx) == _want)
+
+# EB9 the confirm count is a tunable
+ctx, rec = _edgectx(bridge=_BR_DOWN)
+ctx.cfg.edge_bridge_confirm = 1
+EdgeBrokerHealer().run(ctx)
+check("EB9 EDGE_BRIDGE_CONFIRM=1 -> reported on the first tick", len(_evs(rec, "edge.bridge-down")) == 1)
+
+# --- EI: identity -------------------------------------------------------------------------------------------
+_ed = tempfile.mkdtemp(); _TMP.append(_ed)
+def _cab(text, device_id=None):
+    p = os.path.join(_ed, "cabinet.yaml")
+    with open(p, "w") as f:
+        f.write(text)
+    e = os.path.join(_ed, ".env")
+    with open(e, "w") as f:
+        f.write(("DEVICE_ID=%s\n" % device_id) if device_id else "MQTT_HOST=x\n")
+    return Config(env_path=e, overrides={"HEALER_EDGE_CONFIG": p})
+
+_c = _cab("# SmartPlant IRIV edge\ncabinet_id: SP1-WP-01\nmachine_id: NYP-CTL-006\nconsole_pin: \"x\"\n")
+check("EI1 no DEVICE_ID + cabinet.yaml -> node_id = cabinet_id", _c.node_id == "SP1-WP-01" and _c.edge_board == "SP1-WP-01")
+check("EI1 ... and the event atom carries it as n", _json.loads(_EVM._atom(_c, "agent.alive", {}))["n"] == "SP1-WP-01")
+_c = _cab("cabinet_id: SP1-WP-01\n", device_id="PAT-PIT-001")
+check("EI2 a DEVICE_ID always wins (a water station's identity cannot change)", _c.node_id == "PAT-PIT-001")
+_c = Config(env_path=os.devnull, overrides={"HEALER_EDGE_CONFIG": os.path.join(_ed, "absent.yaml")})
+check("EI3 no cabinet.yaml -> hostname, as before", _c.edge_board == "" and _c.node_id == _c.hostname)
+check("EI3 default path is the edge install's", _CFGM.EDGE_CONFIG == "/var/lib/smartplant-edge/cabinet.yaml"
+      and Config(env_path=os.devnull, overrides={}).edge_config == "/var/lib/smartplant-edge/cabinet.yaml")
+for _txt, _want in (('cabinet_id: "SP1-WP-02"\n', "SP1-WP-02"),
+                    ("cabinet_id: 'SP1-WP-03'   # board label\n", "SP1-WP-03"),
+                    ("cabinet_id: SP1-WP-04  # board label\n", "SP1-WP-04"),
+                    ("mqtt:\n  cabinet_id: NESTED\n", ""),
+                    ("cabinet_id: SP1/WP+01\n", ""),
+                    ("cabinet_id: \"SP1 WP\"\n", ""),
+                    ("cabinet_id:\n", ""),
+                    ("machine_id: NYP-CTL-006\n", "")):
+    _c = _cab(_txt)
+    check("EI4 %r -> %r (else hostname)" % (_txt.strip()[:32], _want),
+          _c.edge_board == _want and _c.node_id == (_want or _c.hostname))
+
+# --- ER/EM/PY: registry, manifest, python 3.9 grammar ---------------------------------------------------------
+_n = [h.name for h in default_registry()]
+check("ER edge-liveness runs right after the station liveness healer", _n.index("edge-liveness") == _n.index("liveness") + 1)
+check("ER edge-broker after edge-liveness and the MQTT channel, before net-probe",
+      _n.index("edge-broker") > _n.index("edge-liveness") and _n.index("edge-broker") == _n.index("mqtt-channel") + 1
+      and _n[-1] == "net-probe")
+_new_codes = ("edge.svc-restarted", "edge.svc-stopped", "edge.svc-ok", "edge-liveness.svc-crash-loop",
+              "edge-liveness.svc-restart-failed", "edge.bridge-down", "edge.bridge-up", "edge.bridge-down-long")
+check("EM manifest decodes every edge code", all(c in _SCH5.CODES for c in _new_codes))
+check("EM escalation codes match the healer name (escalate strips ':svc')",
+      EdgeServicesHealer.name == "edge-liveness")
+check("EM a drop and a long outage are pushed (>= warn); recoveries stay local (info)",
+      all(_SCH5.CODES[c]["sev"] in ("warn", "error") for c in ("edge.bridge-down", "edge.bridge-down-long", "edge.svc-stopped"))
+      and all(_SCH5.CODES[c]["sev"] == "info" for c in ("edge.bridge-up", "edge.svc-ok")))
+import ast as _ast
+import glob as _glob
+_pkg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pat_fleet_healer")
+_bad = []
+for _p in sorted(_glob.glob(os.path.join(_pkg, "**", "*.py"), recursive=True)):
+    try:
+        with open(_p, encoding="utf-8") as _f:
+            _ast.parse(_f.read(), filename=_p, feature_version=(3, 9))
+    except SyntaxError as _e:
+        _bad.append("%s:%s" % (os.path.basename(_p), _e.lineno))
+check("PY39 every healer module parses with the python 3.9 grammar (the signs) %s" % (_bad or ""), not _bad)
 
 # ---------------------------------------------------------------------------
 for d in _TMP:

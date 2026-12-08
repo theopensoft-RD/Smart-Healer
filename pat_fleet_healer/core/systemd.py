@@ -8,6 +8,14 @@ def svc_active(s):
     return sh("systemctl is-active %s" % s)[1] == "active"
 
 
+def svc_state(s):
+    """The raw `systemctl is-active` word: active | inactive | failed | activating | deactivating | reloading
+    ('' when the probe itself failed). svc_active() folds all of these into one bool; a healer that must tell
+    "systemd gave up" (failed) from "stopped by a person" (inactive) and "systemd is restarting it" (activating)
+    reads this instead (healers/edge_services.py)."""
+    return sh("systemctl is-active %s" % s)[1]
+
+
 def svc_enabled(s):
     """True when the unit is meant to run on this node (`systemctl is-enabled` = enabled). A disabled unit is off on
     purpose - the radar worker of a flow-only node (MODE=DROPLER), the stream worker of a node without a camera, every

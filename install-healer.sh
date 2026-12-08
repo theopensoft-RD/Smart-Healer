@@ -41,7 +41,9 @@ BASE="${HEALER_RELEASE_BASE:-https://raw.githubusercontent.com/theopensoft-RD/Sm
 # every unit the healer restarts (core/systemd.py restart(), healers/stream_socket.py). Each gets
 # exactly "systemctl reset-failed <unit>" + "systemctl restart <unit>" - nothing broader.
 # tests/test_install.py fails when the code names a unit that is missing here.
-HEALER_UNITS="pat-smart-radar pat-smart-dropler pat-smart-stream redis-server beszel-agent pat-sig pat-sig-stream"
+# The last four are the SmartPlant IRIV edge board's units (healers/edge_services.py restarts them only
+# when systemd reports them FAILED). On a node without them the rules match nothing.
+HEALER_UNITS="pat-smart-radar pat-smart-dropler pat-smart-stream redis-server beszel-agent pat-sig pat-sig-stream smartplant-edge smartplant-console smartplant-oled mosquitto"
 MMCLI=/usr/bin/mmcli          # healers/connectivity.py calls this exact path: sudo -n /usr/bin/mmcli -m any --reset
 
 U=admin; FROM=""; ALLOW_SCAN=0; NO_ENABLE=0; R=""
