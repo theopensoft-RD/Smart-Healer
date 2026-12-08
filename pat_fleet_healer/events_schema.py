@@ -68,6 +68,9 @@ CODES = {
     "agent.state-unwritable": {"sev": "error", "desc": "state dir not writable: the rate limiter AND the local event log are dead. Healers still act, but UNCAPPED - a repair is never withheld because a quota record failed",
                       "cause": "state dir owned by another user (the radar/stream services run as root; whoever created the dir first owns it) or the disk is full",
                       "fix": "sudo chown admin:admin ~/.local/state/pat-smart ~/.local/state/pat-smart/logs; check df -h; then systemctl start pat-fleet-healer.service and confirm events.jsonl appears"},
+    "agent.events-topic-invalid": {"sev": "warn", "desc": "HEALER_EVENTS_TOPIC (d.value) is not a usable topic template (d.why: too-long | wildcard | no-node | bad-char | leading-slash | empty-level | reserved), so events are pushed to the default d.using instead. Said once per distinct bad value",
+                      "cause": "a typo in .env: an MQTT wildcard '+'/'#' (also an inline '# comment'), a missing {node}, an empty level ('a//b', a trailing '/'), a leading '/' or '$', a space, a brace other than {node}, or over 128 characters",
+                      "fix": "correct HEALER_EVENTS_TOPIC in ~/.config/pat-smart/.env (e.g. a/b/{node}/c), or delete the line for the default fleet/events/{node}; on a board whose broker bridges only listed topics, the default topic does not leave the board"},
 
     # --- dependency (F12 redis) ---
     "dependency.redis-down-rate-exceeded": {"sev": "warn", "desc": "redis down + restart rate exceeded",

@@ -15,6 +15,7 @@ import json
 import gzip
 import shutil
 from ..events_schema import CODES
+from ..config import EVENTS_TOPIC_DEFAULT
 from . import mqtt
 
 EVENTS_FILE = "events.jsonl"
@@ -55,6 +56,14 @@ def push_health(cfg):
     if st.get("fail"):
         out["pfail"] = int(st["fail"])
     return out
+
+
+def topic(cfg):
+    """The central topic of this node's events: cfg.events_topic (HEALER_EVENTS_TOPIC, already
+    validated by Config) with `{node}` filled in. Default `fleet/events/<node_id>`. A cfg without the
+    attribute (a hand-built test double) gets the default."""
+    tpl = getattr(cfg, "events_topic", "") or EVENTS_TOPIC_DEFAULT
+    return tpl.replace("{node}", cfg.node_id)
 
 
 def _atom(cfg, code, fields):
@@ -116,7 +125,7 @@ def emit(cfg, code, fields=None, push=None):
         # escape here kills the entire tick - every healer, not just the push.
         try:
             ok = mqtt.publish(cfg.mqtt_host, cfg.mqtt_port,
-                              "fleet/events/%s" % cfg.node_id, line, cfg.node_id,
+                              topic(cfg), line, cfg.node_id,
                               username=getattr(cfg, "mqtt_username", "") or None,
                               password=getattr(cfg, "mqtt_password", "") or None,
                               ca=getattr(cfg, "mqtt_ca", "") or None,

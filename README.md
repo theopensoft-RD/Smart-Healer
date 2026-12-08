@@ -66,6 +66,25 @@ not every tick · gzip-rotate at rest. ~70-100 B/atom raw, ~10-15× under gzip.
 `healer.pyz collect` packages the manifest + recent events + a live state snapshot
 into one gzip'd, secret-redacted bundle for the agent.
 
+**Where events go.** Every atom is written to the local `events.jsonl`; notable ones (severity
+`warn` and above, plus the heartbeat) are also published over MQTT (QoS 0) to `MQTT_HOST:MQTT_PORT`
+on the topic `fleet/events/<node>`, where `<node>` is the `n` of the atom (`DEVICE_ID`, else the
+edge board's `cabinet_id`, else the hostname). A node can move that topic with an optional `.env`
+line (read like `MQTT_PORT`: `.env` first, then the process environment):
+
+```bash
+HEALER_EVENTS_TOPIC=smartplant/cabinets/{node}/healer   # {node} is replaced by the node name
+```
+
+Unset (or empty) is exactly `fleet/events/{node}`, byte for byte the topic every node has always
+used. The value must contain `{node}`, must not contain the MQTT wildcards `+` / `#` (an inline
+`# comment` counts), must not start with `/` or `$`, must not have an empty level (`a//b`, a
+trailing `/`), and must be printable ASCII without spaces or other `{...}`, at most 128 characters.
+An invalid value is not used: events keep going to `fleet/events/<node>`, and
+`agent.events-topic-invalid` (`warn`) says so once per distinct bad value. This is for a board whose
+local broker bridges only an explicit list of topics to the centre (a SmartPlant edge board): the
+default topic would never leave such a board.
+
 ## Coverage
 
 **Auto-healed (node-local):** radar circuit stuck-open · stream/camera config drift

@@ -8,9 +8,45 @@ import socket
 # The SmartPlant IRIV edge board's own config (repo SmartPlant-IRIV-Edge, install.sh). Its top-level
 # `cabinet_id:` is the board name (e.g. SP1-WP-01). Absent on every water-fleet node.
 EDGE_CONFIG = "/var/lib/smartplant-edge/cabinet.yaml"
-# The name becomes an MQTT topic level (fleet/events/<node_id>) and the `n` of every event, so only a
-# plain token is accepted: no '/', '+', '#', spaces or quotes. Anything else falls back to the hostname.
+# The name becomes an MQTT topic level (fleet/events/<node_id>, or the {node} of HEALER_EVENTS_TOPIC) and
+# the `n` of every event, so only a plain token is accepted: no '/', '+', '#', spaces or quotes. Anything
+# else falls back to the hostname.
 _EDGE_BOARD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# The topic notable events are pushed to (core/events.py). HEALER_EVENTS_TOPIC overrides it; `{node}`
+# is replaced by node_id. Unset = this default, the topic every node has always published to. A board
+# whose local broker forwards only an explicit list of topics (a SmartPlant edge board's bridge) sets
+# a topic on that list instead.
+EVENTS_TOPIC_DEFAULT = "fleet/events/{node}"
+EVENTS_TOPIC_MAX = 128          # characters of the template, before {node} is filled in
+
+
+def check_events_topic(tpl):
+    """"" when `tpl` is a usable HEALER_EVENTS_TOPIC template, else a short reason.
+
+    A publish topic must not carry the MQTT wildcards '+' / '#', must not have an empty level ('a//b',
+    a trailing '/') or a leading '/', and must not start with '$' (reserved for the broker). The
+    template must name the node with `{node}`, so two boards can never share one topic. Printable
+    ASCII only, no spaces: an inline `# comment` on the .env line or a typo such as `{cabinet}` is
+    caught here rather than published to a topic nobody reads."""
+    if not tpl:
+        return "empty"
+    if len(tpl) > EVENTS_TOPIC_MAX:
+        return "too-long"
+    if "+" in tpl or "#" in tpl:
+        return "wildcard"
+    if "{node}" not in tpl:
+        return "no-node"
+    rest = tpl.replace("{node}", "")
+    if any(not ("!" <= ch <= "~") for ch in rest) or "{" in rest or "}" in rest:
+        return "bad-char"
+    if tpl.startswith("/"):
+        return "leading-slash"
+    if "" in tpl.split("/"):
+        return "empty-level"
+    if tpl.startswith("$"):
+        return "reserved"
+    return ""
 
 
 class Config:
@@ -62,6 +98,13 @@ class Config:
         _tls = (self.mqtt_ca, self.mqtt_cert, self.mqtt_key)
         if not (all(_tls) and all(os.path.exists(p) for p in _tls)):
             self.mqtt_ca = self.mqtt_cert = self.mqtt_key = ""
+        # Topic template for the central event push; `{node}` = node_id. Unset or empty = the default,
+        # byte-identical to every release before it existed. An invalid value is NOT used: the default is,
+        # and runner reports it once (agent.events-topic-invalid) - a typo must never silence the push.
+        self.events_topic_raw   = (self.env.get("HEALER_EVENTS_TOPIC") or o.get("HEALER_EVENTS_TOPIC") or "").strip()
+        self.events_topic_error = check_events_topic(self.events_topic_raw) if self.events_topic_raw else ""
+        self.events_topic       = (self.events_topic_raw if self.events_topic_raw and not self.events_topic_error
+                                   else EVENTS_TOPIC_DEFAULT)
         # uplink class: robustel (RPi5+Robustel) | ec25 (IRIV internal Quectel EC25) | none ; "auto" = detect
         self.uplink      = (self.env.get("UPLINK") or o.get("UPLINK") or "auto").lower()
 
