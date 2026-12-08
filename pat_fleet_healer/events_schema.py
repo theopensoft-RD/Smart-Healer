@@ -148,6 +148,30 @@ CODES = {
     "dropler.fitted":        {"sev": "info", "desc": "a serial adapter appeared (d.devices) after a not-fitted report",
                       "cause": "hardware fitted / re-plugged", "fix": "none"},
 
+    # --- E5/E6 SmartPlant IRIV edge boards (plant cabinets + outside vibration boards; n = cabinet_id).
+    #     Emitted only where the unit smartplant-edge exists and is enabled - never on a water-fleet node. ---
+    "edge.svc-restarted":    {"sev": "warn", "desc": "edge unit d.svc was d.was (systemd had given up on it) past the startup grace -> reset-failed + restart (L1). Only FAILED units are restarted; a stopped one is reported, never started",
+                      "cause": "the unit crash-looped past its start limit (smartplant-edge: 10 starts in 5 min) or failed to start: config error in /var/lib/smartplant-edge/cabinet.yaml, RS485/GPIO fault, missing venv after a bad deploy, mosquitto config",
+                      "fix": "none if it stays up; otherwise journalctl -u d.svc on the board. smartplant-recover.timer (root, every 10 min) does the same repair as a backstop"},
+    "edge.svc-stopped":      {"sev": "warn", "desc": "edge unit d.svc is enabled but STOPPED (inactive, not failed) on two consecutive ticks - left alone on purpose",
+                      "cause": "someone ran systemctl stop (the edge README stops smartplant-edge before running the agent by hand: two agents would fight for the GPIO/DO lines that start and stop motors)",
+                      "fix": "if nobody is working on the cabinet: sudo systemctl start d.svc. The healer never starts a stopped edge unit"},
+    "edge.svc-ok":           {"sev": "info", "desc": "edge unit d.svc is running again after the earlier report d.was (stopped | crash-loop)",
+                      "cause": "started by a person, by smartplant-recover.timer or by the healer", "fix": "none"},
+    "edge-liveness.svc-crash-loop": {"sev": "error", "desc": "edge unit d.svc keeps failing and the restart quota (3 per 30 min) is spent; said once per quota window",
+                      "cause": "a fault a restart does not clear: broken config, hardware (RS485 sensor bus, GPIO), a bad release", "fix": "journalctl -u d.svc on the board; roll the edge release back (tools/release.sh rollback) if it started after a deploy"},
+    "edge-liveness.svc-restart-failed": {"sev": "error", "desc": "the healer could not restart edge unit d.svc",
+                      "cause": "no NOPASSWD sudoers rule for the healer's account on this board (/etc/sudoers.d/pat-healer, written by install-healer.sh), or the unit refuses to start",
+                      "fix": "check sudo -n -l as the healer's user; systemctl status d.svc"},
+    "edge.bridge-down":      {"sev": "warn", "desc": "the cabinet broker's bridge d.bridge to the central broker is DISCONNECTED (seen on d.ticks consecutive ticks; retained $SYS/broker/connection/<id>/state = 0). d.wan: did the internet answer at that moment. Report only",
+                      "cause": "wan=false: the board's own uplink (4G/LAN) is down, not the bridge. wan=true: the central broker is unreachable from here or refuses this cabinet (certificate expired or revoked, ACL, password, broker down)",
+                      "fix": "nothing on the board first: the bridge retries by itself and local control keeps working. If it lasts: /var/log/mosquitto/mosquitto.log on the board, tools/apply_uplink.py --check, the cabinet certificate"},
+    "edge.bridge-up":        {"sev": "info", "desc": "the bridge d.bridge is connected again after a reported drop of d.down_s s",
+                      "cause": "uplink / central broker back", "fix": "none"},
+    "edge.bridge-down-long": {"sev": "error", "desc": "the bridge d.bridge has been disconnected for d.down_s s while the cabinet's mosquitto is running (d.wan as in edge.bridge-down). Said once per outage. The healer does NOT restart mosquitto",
+                      "cause": "a cause a restart does not change: WAN, central broker, or this cabinet's credentials; a restart would also cut the local console-to-agent path that works while the uplink is down",
+                      "fix": "a human: wan=false -> SIM/4G/LAN at the cabinet; wan=true -> central broker logs for this client id, certificate validity/revocation, then mosquitto.log on the board"},
+
     # --- stream re-publish (F17) ---
     "stream-republish.republish-rate-exceeded":       {"sev": "warn",  "desc": "F17 re-publish rate exceeded",
                       "cause": "AMS flapping or stream repeatedly wedged", "fix": "check AMS ingest health; if AMS ok, check node stream"},

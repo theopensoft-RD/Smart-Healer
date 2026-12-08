@@ -2,7 +2,15 @@
 env-overridable for tests and per-node tuning. Pass `overrides` (a dict) to
 construct a Config without touching os.environ - used by the test suite."""
 import os
+import re
 import socket
+
+# The SmartPlant IRIV edge board's own config (repo SmartPlant-IRIV-Edge, install.sh). Its top-level
+# `cabinet_id:` is the board name (e.g. SP1-WP-01). Absent on every water-fleet node.
+EDGE_CONFIG = "/var/lib/smartplant-edge/cabinet.yaml"
+# The name becomes an MQTT topic level (fleet/events/<node_id>) and the `n` of every event, so only a
+# plain token is accepted: no '/', '+', '#', spaces or quotes. Anything else falls back to the hostname.
+_EDGE_BOARD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class Config:
@@ -14,6 +22,10 @@ class Config:
         # identity / targets
         self.device_id   = self.env.get("DEVICE_ID", "")       # SENSOR identity; gates sensor/stream healers (empty on signage)
         self.hostname    = socket.gethostname() or "unknown"
+        # SmartPlant edge board name (cabinet_id in cabinet.yaml); "" on every node without that file. Only
+        # used for node_id when there is no DEVICE_ID, so a water station's identity can never change.
+        self.edge_config = o.get("HEALER_EDGE_CONFIG") or EDGE_CONFIG
+        self.edge_board  = self._edge_board(self.edge_config)
         # radar.py reads env HOST (default .106) -> match it so we probe the RIGHT sensor IP
         self.modbus_host = self.env.get("HOST") or self.env.get("MODBUS_HOST") or "192.168.1.106"
         self.mqtt_host   = self.env.get("MQTT_HOST", "localhost")
@@ -103,6 +115,12 @@ class Config:
         self.wan_down_confirm = int(o.get("WAN_DOWN_CONFIRM", "3"))   # consecutive WAN-down ticks before acting (verify-before-concluding)
         self.ec25_settle_s    = int(o.get("EC25_SETTLE_S", "45"))     # wait after modem reset before judging recovery (< ~60s tick)
 
+        # SmartPlant edge: the cabinet broker's bridge to the central broker (healers/edge_broker.py, report only).
+        # A drop is reported after EDGE_BRIDGE_CONFIRM consecutive ticks (a one-tick 4G blip is not news), and
+        # once more, as an error for a human, when it has lasted EDGE_BRIDGE_LONG_S.
+        self.edge_bridge_confirm = self._int(o.get("EDGE_BRIDGE_CONFIRM"), 2)
+        self.edge_bridge_long_s  = self._int(o.get("EDGE_BRIDGE_LONG_S"), 1800)
+
     @staticmethod
     def _int(v, default):
         """Never let a malformed .env line crash the tick - fall back to default."""
@@ -125,11 +143,37 @@ class Config:
             pass
         return d
 
+    @staticmethod
+    def _edge_board(path):
+        """`cabinet_id` from a SmartPlant edge board's cabinet.yaml, or "" (no file, unreadable, no such
+        top-level key, or a value that is not a plain token). Never raises.
+
+        Standard library only (no PyYAML on the signs' python 3.9): the one top-level scalar line is read,
+        e.g. `cabinet_id: SP1-WP-01`, `cabinet_id: "SP1-WP-01"  # comment`. An indented `cabinet_id:` belongs
+        to some other mapping and is ignored."""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    if not ln.startswith("cabinet_id:"):
+                        continue
+                    v = ln[len("cabinet_id:"):].strip()
+                    if v[:1] in ("'", '"'):
+                        q = v[0]
+                        end = v.find(q, 1)
+                        v = v[1:end] if end > 0 else ""
+                    else:
+                        v = v.split(" #", 1)[0].split("\t#", 1)[0].strip()
+                    return v if _EDGE_BOARD.match(v) else ""
+        except Exception:
+            pass
+        return ""
+
     @property
     def node_id(self):
-        # telemetry identity for events/MQTT: sensor DEVICE_ID if present, else hostname
-        # -> infra-only signage nodes (pisn, no sensor DEVICE_ID) stay attributable (PTY-PISN00x)
-        return self.device_id or self.hostname
+        # telemetry identity for events/MQTT: sensor DEVICE_ID if present, else the SmartPlant edge board name
+        # (cabinet_id), else hostname -> infra-only signage nodes (pisn, no sensor DEVICE_ID, no cabinet.yaml)
+        # stay attributable as before (PTY-PISN00x)
+        return self.device_id or self.edge_board or self.hostname
 
     def state_path(self, name):
         return os.path.join(self.state_dir, name)

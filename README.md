@@ -73,6 +73,14 @@ into one gzip'd, secret-redacted bundle for the agent.
 re-publish, fleet-staggered) · service crash · redis down · disk hygiene ·
 monitoring-agent stopped.
 
+**SmartPlant IRIV edge boards** (plant cabinets, outside vibration boards; only where the unit
+`smartplant-edge` exists and is enabled, one `systemctl` call and nothing else on any other node):
+a `smartplant-edge` / `smartplant-console` / `smartplant-oled` / `mosquitto` unit that systemd
+reports **failed** is restarted (a **stopped** one is reported, never started: it may be a
+technician running the agent by hand) · the cabinet broker's bridge to the central broker is
+reported on change (`edge.bridge-down` / `edge.bridge-up`), never restarted. Events carry the
+board's `cabinet_id` from `/var/lib/smartplant-edge/cabinet.yaml` when there is no `DEVICE_ID`.
+
 **Escalate-only (needs a human):** sensor hardware dead · sensor relocated/re-addressed
 (a candidate is reported, **never auto-repointed** — wrong device = wrong reading) ·
 camera absent · WAN down · physical faults (connector water-ingress, cable strain).
@@ -169,8 +177,9 @@ Guards, from the code they protect against:
 `/etc/sudoers.d/pat-healer` allows exactly what the healer runs with `sudo -n` -
 `systemctl reset-failed <unit>` and `systemctl restart <unit>` for `pat-smart-radar`,
 `pat-smart-dropler`, `pat-smart-stream`, `redis-server`, `beszel-agent`, `pat-sig`,
-`pat-sig-stream`, and `/usr/bin/mmcli -m any --reset`. `tests/test_install.py` fails when the
-code starts to need a command or unit that is not in that list.
+`pat-sig-stream`, the SmartPlant edge units `smartplant-edge`, `smartplant-console`,
+`smartplant-oled`, `mosquitto`, and `/usr/bin/mmcli -m any --reset`. `tests/test_install.py` fails
+when the code starts to need a command or unit that is not in that list.
 
 ## Known follow-ups (need a healer release; not changed by the installer work)
 

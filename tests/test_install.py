@@ -146,7 +146,10 @@ EXPECT_UNITS = {
         "[Install]\nWantedBy=timers.target\n",
 }
 UNITS = ["pat-smart-radar", "pat-smart-dropler", "pat-smart-stream", "redis-server", "beszel-agent",
-         "pat-sig", "pat-sig-stream"]
+         "pat-sig", "pat-sig-stream",
+         # SmartPlant IRIV edge boards (healers/edge_services.py)
+         "smartplant-edge", "smartplant-console", "smartplant-oled", "mosquitto"]
+EDGE_UNITS = ["smartplant-edge", "smartplant-console", "smartplant-oled", "mosquitto"]
 
 
 def sudo_rules(text):
@@ -192,7 +195,7 @@ check("C1 the code's sudo commands are only systemctl reset-failed/restart <unit
 _lits = set()
 for f, s in _code.items():
     if os.sep + "healers" + os.sep in f or os.sep + "core" + os.sep in f:
-        _lits |= set(re.findall(r'"((?:pat-(?:smart|sig)[a-z0-9-]*)|redis-server|beszel-agent)"', s))
+        _lits |= set(re.findall(r'"((?:pat-(?:smart|sig)[a-z0-9-]*)|(?:smartplant-[a-z0-9-]+)|mosquitto|redis-server|beszel-agent)"', s))
 check("C2 every unit the code names has a sudoers rule (%s)" % ",".join(sorted(_lits - set(UNITS)) or ["ok"]),
       _lits and _lits <= set(UNITS))
 check("C3 no rule for a unit the code never names (%s)" % ",".join(sorted(set(UNITS) - _lits) or ["ok"]),
@@ -217,6 +220,9 @@ _want.append("admin ALL=(root) NOPASSWD: /usr/bin/mmcli -m any --reset")
 check("I1 sudoers = exactly reset-failed+restart per healer unit + the mmcli reset", _rules == _want)
 check("I1 sudoers: radar/stream/redis AND dropler/beszel/pat-sig/pat-sig-stream covered",
       all(any(" restart %s" % u in r for r in _rules) for u in UNITS))
+check("I1 sudoers: the four SmartPlant edge units get exactly reset-failed + restart, nothing else",
+      all(sum(1 for r in _rules if r.endswith(" restart %s" % u)) == 1 for u in EDGE_UNITS)
+      and not any(re.search(r"systemctl (?:start|stop|enable|disable|\*)", r) for r in _rules))
 check("I1 healer.pyz = the signed dist/ artifact", rd(P["pyz"]) == DIST_PYZ)
 check("I1 healer.pyz.good = the same artifact (after the first tick)", rd(P["good"]) == DIST_PYZ)
 check("I1 healer-release.pub installed", rd(os.path.join(P["w"], "healer-release.pub")) == rd(PUB))
