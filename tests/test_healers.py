@@ -2282,7 +2282,7 @@ h = StreamCameraHealer(); h._scan_554 = lambda ctx: []
 h.run(ctx)
 check("V8e no camera (stream disabled) -> no repair, no escalation, no event",
       rec["restart"] == [] and rec["escalate"] == [] and rec["events"] == [])
-check("V8 version 541", _V == "541")
+check("V8 version 542", _V == "542")
 
 # ===========================================================================
 # E5/E6 SmartPlant IRIV edge boards (plant cabinets + outside vibration boards)
