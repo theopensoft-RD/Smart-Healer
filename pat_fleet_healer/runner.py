@@ -18,6 +18,7 @@ def run(cfg=None, ctx=None, registry=None):
         # the human line reaches journald even when nothing can be written locally.
         # Silence here is what hid 649 aborted remediations on 4 nodes for months.
         ctx.event("agent.state-unwritable", dir=cfg.state_dir)
+    _report_events_topic(cfg, ctx)
     has_id = bool(cfg.device_id)
     if not has_id:
         ctx.event("agent.infra-only")                       # identity-less node (e.g. pisn signage IRIV): run infra healers only
@@ -41,6 +42,29 @@ def run(cfg=None, ctx=None, registry=None):
 
 def main():
     run()
+
+
+_TOPIC_STATE = "events_topic"
+
+
+def _report_events_topic(cfg, ctx):
+    """HEALER_EVENTS_TOPIC is set but unusable: Config already fell back to the default topic, and
+    this says so ONCE per distinct bad value (a config truth, not a fault - not every tick). A valid
+    value clears the record, so a later mistake is said again. Where the variable is unset (every
+    water-fleet node) nothing is read or written."""
+    raw = getattr(cfg, "events_topic_raw", "")
+    if not raw:
+        return
+    st = ctx.state_load(_TOPIC_STATE) or {}
+    err = getattr(cfg, "events_topic_error", "")
+    if not err:
+        if st.get("bad"):
+            ctx.state_save(_TOPIC_STATE, {})
+        return
+    if st.get("bad") == raw:
+        return
+    ctx.state_save(_TOPIC_STATE, {"bad": raw})
+    ctx.event("agent.events-topic-invalid", value=raw[:160], why=err, using=cfg.events_topic)
 
 
 def _workers_identity(cfg):

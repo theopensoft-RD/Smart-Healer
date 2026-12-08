@@ -1528,6 +1528,159 @@ finally:
     _events.mqtt.publish = _orig_pub
     _escalate.mqtt.publish = _orig_pub
 
+# ---- HEALER_EVENTS_TOPIC: the event push topic as a {node} template -------------
+# Unset must be byte-for-byte what every node published before the setting existed; an edge board
+# whose local broker bridges only listed topics points it at one of them.
+from pat_fleet_healer import config as _config
+
+def _tcfg(env_lines=None, overrides=None, device_id="PAT-TEST-T"):
+    """A Config built the production way: a real .env file (when env_lines) plus an overrides dict."""
+    p = os.devnull
+    if env_lines is not None:
+        d = tempfile.mkdtemp(); _TMP.append(d)
+        p = os.path.join(d, ".env")
+        with open(p, "w") as f:
+            f.write("\n".join(env_lines) + "\n")
+    c = Config(env_path=p, overrides=dict(overrides or {}))
+    c.state_dir = tempfile.mkdtemp(); _TMP.append(c.state_dir)
+    c.device_id = device_id; c.dry_run = False
+    return c
+
+# HT1 unset -> the old topic, nothing flagged
+_c = _tcfg()
+check("HT1 unset -> template is fleet/events/{node}", _c.events_topic == "fleet/events/{node}")
+check("HT1 unset -> nothing to report", _c.events_topic_raw == "" and _c.events_topic_error == "")
+check("HT1 unset -> topic() == the old 'fleet/events/%s' % node_id",
+      _events.topic(_c) == "fleet/events/%s" % _c.node_id == "fleet/events/PAT-TEST-T")
+_c.device_id = ""
+check("HT1 unset, no DEVICE_ID -> still fleet/events/<hostname>", _events.topic(_c) == "fleet/events/%s" % _c.hostname)
+class _Bare(object):
+    node_id = "N9"
+check("HT1 a cfg without the attribute -> the default", _events.topic(_Bare()) == "fleet/events/N9")
+check("HT1 an empty line (HEALER_EVENTS_TOPIC=) = unset",
+      _tcfg(["HEALER_EVENTS_TOPIC="]).events_topic == "fleet/events/{node}"
+      and _tcfg(["HEALER_EVENTS_TOPIC="]).events_topic_error == "")
+
+# HT2 unset -> the publish CALL is exactly the pre-template one (every argument)
+_got = []
+def _cap(*a, **k):
+    _got.append((a, k)); return True
+try:
+    _events.mqtt.publish = _cap
+    _c = _tcfg(); _c.mqtt_host = "broker.invalid"; _c.mqtt_port = 18831
+    _events.emit(_c, "radar.sensor-absent")
+    _line = open(os.path.join(_c.state_dir, "events.jsonl")).read().splitlines()[-1]
+    check("HT2 unset -> publish(host, port, 'fleet/events/<node>', line, node, creds/TLS None) unchanged",
+          _got == [(("broker.invalid", 18831, "fleet/events/PAT-TEST-T", _line, "PAT-TEST-T"),
+                    {"username": None, "password": None, "ca": None, "cert": None, "key": None})])
+finally:
+    _events.mqtt.publish = _orig_pub
+
+# HT3 unset -> the bytes on the wire are identical to the pre-template call. Broker A hears emit();
+# broker B hears the literal old expression with the same line. CONNECT and PUBLISH must match.
+_c = _tcfg(); _c.mqtt_host = "127.0.0.1"
+_ba = FakeBroker(); _c.mqtt_port = _ba.port
+_events.emit(_c, "radar.sensor-absent"); _ba.join()
+_line = open(os.path.join(_c.state_dir, "events.jsonl")).read().splitlines()[-1]
+_bb = FakeBroker()
+_mqtt.publish("127.0.0.1", _bb.port, "fleet/events/%s" % _c.node_id, _line, _c.node_id,
+              username=None, password=None, ca=None, cert=None, key=None); _bb.join()
+check("HT3 unset -> PUBLISH bytes identical to the old 'fleet/events/%s' call",
+      bool(_ba.publish_pkt) and _ba.publish_pkt == _bb.publish_pkt)
+check("HT3 unset -> CONNECT bytes identical too", bool(_ba.connect_pkt) and _ba.connect_pkt == _bb.connect_pkt)
+check("HT3 the PUBLISH carries the length-prefixed topic fleet/events/PAT-TEST-T",
+      b"\x00\x17fleet/events/PAT-TEST-T" in _ba.publish_pkt)
+
+# HT4 set in .env on an edge board (no DEVICE_ID, cabinet_id from cabinet.yaml) -> that topic
+_d = tempfile.mkdtemp(); _TMP.append(_d)
+_cab = os.path.join(_d, "cabinet.yaml")
+open(_cab, "w").write("cabinet_id: CAB-TEST-01\n")
+_c = _tcfg(["MQTT_HOST=127.0.0.1", "HEALER_EVENTS_TOPIC=smartplant/cabinets/{node}/healer"],
+           overrides={"HEALER_EDGE_CONFIG": _cab}, device_id="")
+check("HT4 .env value is taken", _c.events_topic == "smartplant/cabinets/{node}/healer" and _c.events_topic_error == "")
+check("HT4 {node} = the board name", _events.topic(_c) == "smartplant/cabinets/CAB-TEST-01/healer")
+_got = []
+try:
+    _events.mqtt.publish = _cap
+    _events.emit(_c, "edge.bridge-down")
+    check("HT4 emit pushes to the template topic, client id unchanged",
+          len(_got) == 1 and _got[0][0][2] == "smartplant/cabinets/CAB-TEST-01/healer" and _got[0][0][4] == "CAB-TEST-01")
+    check("HT4 the event line itself is unchanged ('n' = node)",
+          _json.loads(_got[0][0][3])["n"] == "CAB-TEST-01")
+finally:
+    _events.mqtt.publish = _orig_pub
+_bt = FakeBroker(); _c.mqtt_port = _bt.port
+_events.emit(_c, "edge.bridge-down"); _bt.join()
+check("HT4 on the wire: length-prefixed smartplant/cabinets/CAB-TEST-01/healer",
+      b"\x00\x26smartplant/cabinets/CAB-TEST-01/healer" in _bt.publish_pkt)
+
+# HT5 same read order as MQTT_PORT: .env first, then the override source
+check("HT5 .env wins over the override source",
+      _tcfg(["HEALER_EVENTS_TOPIC=a/{node}/env"], overrides={"HEALER_EVENTS_TOPIC": "a/{node}/os"}).events_topic == "a/{node}/env")
+check("HT5 no .env line -> the override source",
+      _tcfg(overrides={"HEALER_EVENTS_TOPIC": "a/{node}/os"}).events_topic == "a/{node}/os")
+check("HT5 quotes are stripped like every .env value",
+      _tcfg(['HEALER_EVENTS_TOPIC="a/{node}/q"']).events_topic == "a/{node}/q")
+
+# HT6 validation: a bad value falls back to the default and names why
+_DEF = "fleet/events/{node}"
+for _v, _why in (("fleet/+/{node}", "wildcard"), ("fleet/events/#", "wildcard"),
+                 ("fleet/{node}/#", "wildcard"), ("a/{node}/b  # comment", "wildcard"),
+                 ("fleet/events", "no-node"), ("fleet/events/{NODE}", "no-node"),
+                 ("/fleet/{node}", "leading-slash"), ("fleet//{node}", "empty-level"),
+                 ("fleet/{node}/", "empty-level"), ("{node}/", "empty-level"),
+                 ("$SYS/{node}", "reserved"), ("a b/{node}", "bad-char"),
+                 ("a/{node}/{leaf}", "bad-char"), ("a/{node}/น", "bad-char"),
+                 ("a/{node}\t/b", "bad-char"), ("a/{node}/" + "x" * 120, "too-long")):
+    _c = _tcfg(overrides={"HEALER_EVENTS_TOPIC": _v})
+    check("HT6 %-26s -> %s, default used" % (ascii(_v[:24]), _why),
+          _c.events_topic == _DEF and _c.events_topic_error == _why and _c.events_topic_raw == _v.strip())
+for _v in ("smartplant/cabinets/{node}/healer", "{node}", "{node}/events", "fleet/events/{node}",
+           "a/{node}/b/{node}", "a-b_c.d/{node}", "a/{node}/" + "x" * 119):
+    _c = _tcfg(overrides={"HEALER_EVENTS_TOPIC": _v})
+    check("HT6 %-26s accepted" % ascii(_v[:24]), _c.events_topic == _v and _c.events_topic_error == "")
+check("HT6 check_events_topic('') -> empty", _config.check_events_topic("") == "empty")
+check("HT6 128 characters is the limit",
+      _config.check_events_topic("{node}/" + "x" * 121) == ""
+      and _config.check_events_topic("{node}/" + "x" * 122) == "too-long")
+
+# HT7 a bad value is SAID ONCE (per distinct value), never every tick
+def _topic_ctx(value):
+    ctx, rec = mkctx()
+    c = _tcfg(overrides={"HEALER_EVENTS_TOPIC": value} if value is not None else None, device_id="PAT-TEST-001")
+    ctx.cfg = c
+    return ctx, rec
+ctx, rec = _topic_ctx("fleet/+/{node}")
+for _ in range(3):
+    runner.run(cfg=ctx.cfg, ctx=ctx, registry=[])
+_inv = [f for c, f in rec["events"] if c == "agent.events-topic-invalid"]
+check("HT7 invalid -> agent.events-topic-invalid ONCE over 3 ticks", len(_inv) == 1)
+check("HT7 the report names the value, the reason and the topic used",
+      _inv and _inv[0] == {"value": "fleet/+/{node}", "why": "wildcard", "using": "fleet/events/{node}"})
+check("HT7 the tick still completes", len(rec["hb"]) == 3)
+ctx.cfg = _tcfg(overrides={"HEALER_EVENTS_TOPIC": "fleet/{node}/#"}, device_id="PAT-TEST-001")
+runner.run(cfg=ctx.cfg, ctx=ctx, registry=[])
+check("HT7 a DIFFERENT bad value is said again",
+      [f["value"] for c, f in rec["events"] if c == "agent.events-topic-invalid"] == ["fleet/+/{node}", "fleet/{node}/#"])
+ctx.cfg = _tcfg(overrides={"HEALER_EVENTS_TOPIC": "a/{node}/b"}, device_id="PAT-TEST-001")
+runner.run(cfg=ctx.cfg, ctx=ctx, registry=[])
+check("HT7 a valid value clears the record (no event)",
+      rec["saved"] == {} and len([1 for c, _ in rec["events"] if c == "agent.events-topic-invalid"]) == 2)
+ctx.cfg = _tcfg(overrides={"HEALER_EVENTS_TOPIC": "fleet/+/{node}"}, device_id="PAT-TEST-001")
+runner.run(cfg=ctx.cfg, ctx=ctx, registry=[])
+check("HT7 ... so the first mistake, made again later, is said again",
+      len([1 for c, _ in rec["events"] if c == "agent.events-topic-invalid"]) == 3)
+_touched = []
+ctx, rec = mkctx(state_load=lambda n: (_touched.append(n) or {}), state_save=lambda n, d: _touched.append(n))
+runner.run(cfg=ctx.cfg, ctx=ctx, registry=[])
+check("HT7 unset (the water fleet) -> no event, no state read or written",
+      not any(c == "agent.events-topic-invalid" for c, _ in rec["events"]) and "events_topic" not in _touched)
+
+# HT8 the code is in the manifest and pushed (>= warn)
+from pat_fleet_healer import events_schema as _SCHT
+check("HT8 agent.events-topic-invalid in the manifest, sev warn",
+      _SCHT.CODES.get("agent.events-topic-invalid", {}).get("sev") == "warn")
+
 # ===========================================================================
 # v536 - E1 stream socket wedge, E2 MQTT channel, E3 VEGAMET loop, E4 boot / dropler
 # ===========================================================================
