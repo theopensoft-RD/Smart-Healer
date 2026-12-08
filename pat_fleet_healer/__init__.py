@@ -1,6 +1,9 @@
 """pat-fleet-healer - node-local self-healing agent (ADR-037).
 
-Modular package (rev 535 - documentation caught up with the code: the self-update
+Modular package (rev 541 - two false reports on CM5 (IRIV) and flow-only nodes: the dropler
+check now also counts the CM5's on-board RS485 ports (/dev/ttyACM*), and the VEGAMET loop check is
+silent when the radar worker is disabled (a flow-only node has no controller); nothing else changed;
+rev 535 - documentation caught up with the code: the self-update
 event codes are in the manifest at last (they are written by the shell script, so they
 were never decodable), d.build is described on the heartbeat, --build is in the help,
 and the stale "keep previous for rollback" comment is gone;
@@ -64,4 +67,4 @@ Architecture:
   healers/registry.py  - ordered registry (dependency-first run order)
   runner.run()         - the engine: build ctx, run registry, per-healer isolation
 """
-__version__ = "540"
+__version__ = "541"

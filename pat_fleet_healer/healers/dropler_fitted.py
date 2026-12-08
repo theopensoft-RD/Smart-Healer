@@ -33,4 +33,7 @@ class DroplerFittedHealer(Healer):
 
     @staticmethod
     def _serial_devices():
-        return sorted(glob.glob("/dev/ttyUSB*"))
+        # v541: a CM5 (IRIV) carries its RS485 ports on board as /dev/ttyACM*, a USB adapter is /dev/ttyUSB*.
+        # Same order as the workers' own port detection (v9: ttyUSB* first, then ttyACM*). Looking at ttyUSB*
+        # only called every CM5 FULL station "not fitted" once per boot.
+        return sorted(glob.glob("/dev/ttyUSB*")) + sorted(glob.glob("/dev/ttyACM*"))

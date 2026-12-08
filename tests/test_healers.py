@@ -1875,6 +1875,33 @@ ctx, rec = mkctx(env={"MODE": "FULL"}, state={"missing": True, "boot": ""})
 d.run(ctx)
 check("D4 adapter appears -> dropler.fitted", any(c == "dropler.fitted" for c, _ in rec["events"]))
 
+# v541: a CM5 (IRIV) has its RS485 ports on board as /dev/ttyACM* - the REAL lookup must count them
+import pat_fleet_healer.healers.dropler_fitted as _DF
+_glob0 = _DF.glob.glob
+_DF.glob.glob = lambda p: {"/dev/ttyUSB*": [], "/dev/ttyACM*": ["/dev/ttyACM1", "/dev/ttyACM0"]}.get(p, [])
+try:
+    check("D5 CM5: ttyACM ports count as fitted", DroplerFittedHealer._serial_devices() == ["/dev/ttyACM0", "/dev/ttyACM1"])
+    _d = DroplerFittedHealer()
+    ctx, rec = mkctx(env={"MODE": "FULL"})
+    _d.run(ctx)
+    check("D6 CM5 FULL node with only ttyACM -> no dropler.not-fitted", not rec["events"])
+    _DF.glob.glob = lambda p: {"/dev/ttyUSB*": ["/dev/ttyUSB0"], "/dev/ttyACM*": ["/dev/ttyACM0"]}.get(p, [])
+    check("D7 USB adapter listed before the on-board ports (the workers' order)",
+          DroplerFittedHealer._serial_devices() == ["/dev/ttyUSB0", "/dev/ttyACM0"])
+finally:
+    _DF.glob.glob = _glob0
+
+# v541: a flow-only node (radar worker disabled on purpose) has no VEGAMET - the loop check says nothing
+_judged = []
+h = VegametLoopHealer()
+h._judge = lambda ctx: _judged.append(1) or ("vegamet-off-network", {"host": "x"})
+ctx, rec = mkctx(svc_enabled=lambda s: s != "pat-smart-radar")
+h.run(ctx)
+check("L-off radar worker disabled -> loop check silent, controller never probed", not rec["events"] and not _judged)
+ctx, rec = mkctx()
+h.run(ctx)
+check("L-on radar worker enabled -> loop check runs as before", _judged and any(c == "radar.vegamet-off-network" for c, _ in rec["events"]))
+
 # --- heartbeat carries the worker identity ---
 _wd = tempfile.mkdtemp(); _TMP.append(_wd)
 os.makedirs(os.path.join(_wd, ".good"))
@@ -2099,7 +2126,7 @@ h = StreamCameraHealer(); h._scan_554 = lambda ctx: []
 h.run(ctx)
 check("V8e no camera (stream disabled) -> no repair, no escalation, no event",
       rec["restart"] == [] and rec["escalate"] == [] and rec["events"] == [])
-check("V8 version 540", _V == "540")
+check("V8 version 541", _V == "541")
 
 # ---------------------------------------------------------------------------
 for d in _TMP:
